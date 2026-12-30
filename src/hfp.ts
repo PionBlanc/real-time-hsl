@@ -5,8 +5,9 @@
  * Topic: /hfp/v2/journey/ongoing/vp/<mode>/<oper>/<veh>/<route>/<dir>/<headsign>/<start>/<next_stop>/<geohash_level>/<geohash...>
  */
 import { CITIES } from '../api/_cities'
-import { MODES, geohashCells, num } from './feed'
-import type { Box, Feed, Mode, Msg } from './feed'
+import { MODES, geohashCells, isTopicLevel, num } from './feed'
+import type { Box, Feed, Mode, Msg, TripRef } from './feed'
+import { clock } from './time'
 
 // VITE_BROKER is only for local testing against a fake broker.
 export const BROKER: string = import.meta.env.VITE_BROKER || 'wss://mqtt.hsl.fi:443/'
@@ -133,6 +134,12 @@ export function areaFilters(
 /** All vehicles on a route, anywhere (route id as in HFP/GTFS without "HSL:", e.g. "2551"). */
 export const routeFilter = (routeId: string): string => `${BASE}/+/+/+/${routeId}/#`
 
+/** The vehicle on one trip: HFP identifies it by route, direction and start time ("HH:mm"). */
+export const tripFilter = (t: TripRef): string | null =>
+  isTopicLevel(t.route) && isTopicLevel(t.dir) && t.start >= 0
+    ? `${BASE}/+/+/+/${t.route}/${t.dir}/+/${clock(t.start)}/#`
+    : null
+
 /** One specific vehicle (oper/veh zero-padded as in the topic). */
 export const vehicleFilter = (oper: string, veh: string): string =>
   `${BASE}/+/${oper}/${veh}/#`
@@ -149,6 +156,7 @@ export const hfp: Feed = {
     // Geohash levels 0–3: only updates after the vehicle moved ~100 m (~12 % of the traffic).
     areaFilters(box, maxFilters, onlyMoved ? [0, 1, 2, 3] : null, topicModes(modes)),
   route: (_city, routeId) => routeFilter(routeId),
+  trip: (_city, t) => tripFilter(t),
   vehicle: (_city, m) => `${BASE}/+/${m.id}/#`, // id = oper/veh, as in the topic
   vehicleNumber: (_city, n) => vehicleNumberFilter(n),
 }

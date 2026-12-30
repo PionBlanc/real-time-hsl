@@ -11,7 +11,7 @@
  */
 import { CITIES } from '../api/_cities'
 import type { City } from '../api/_cities'
-import { MODES, geohashCells, num } from './feed'
+import { MODES, geohashCells, isTopicLevel, num } from './feed'
 import type { Feed, Mode, Msg } from './feed'
 import { helsinkiDate, helsinkiSecondsOfDay } from './time'
 
@@ -202,6 +202,8 @@ export const gtfsrt: Feed = {
     return out
   },
   route: (city, routeId) => `${base(city)}/+/+/+/${routeId}/#`,
+  trip: (city, t) =>
+    isTopicLevel(t.route) && isTopicLevel(t.tripId) ? `${base(city)}/+/+/+/${t.route}/+/+/${t.tripId}/#` : null,
   vehicle: (city, m) => `${base(city)}/${ANY_TRIP}/${m.id.slice(city.id.length + 1)}/#`,
   // The side number is only part of the vehicle id ("6852_810"), which a topic filter can't
   // match: take the whole city (a few hundred vehicles) and let the app pick by Msg.veh.

@@ -7,9 +7,10 @@ import type { MqttStatus } from './mqtt'
 import { COLORS, MODES } from './feed'
 import type { Feed, Mode, Msg } from './feed'
 import { Live, feedOf } from './live'
-import { clock, delayText, helsinkiDate, nowServiceSeconds, tripStartSeconds } from './time'
+import { clock, delayText, helsinkiDate, nowServiceSeconds } from './time'
 import { Vehicles } from './vehicles'
 import { TripLine, escapeHtml } from './trip-line'
+import { departureTripKey, vehicleTripKey } from './trip-match'
 import {
   MissingKeyError,
   STOP_PAGE,
@@ -170,7 +171,11 @@ vehicles.filter = (m) =>
   (terms.length === 0 ||
     (m.city === searchCity.id && !!m.desi && lines.includes(m.desi.toUpperCase())) ||
     isSearchedVehicle(m))
-vehicles.anywhere = isSearchedVehicle
+/** Vehicles on their way to the open stop: kept however far away, so their row can open them. */
+let boardTrips = new Set<string>() // departureTripKey
+let boardRoutes = new Set<string>() // cheap check first: this runs for every new vehicle
+const isBoardVehicle = (m: Msg) => boardRoutes.has(m.route) && boardTrips.has(vehicleTripKey(m))
+vehicles.anywhere = (m) => isSearchedVehicle(m) || isBoardVehicle(m)
 
 // ---------------------------------------------------------------- live data
 
@@ -252,9 +257,10 @@ function updateTopics(): void {
       const box = intersect(view, city.area) // nothing between cities
       if (box) topics.add(city, ...feedOf(city).area(city, box, 160, onlyMoved, shownModes(city)))
     }
-  } else {
+  } else if (!framing) {
     hint = 'Tap a city, or zoom in to see vehicles'
   }
+  addBoardTopics(topics)
   const sel = selected ? vehicles.get(selected) : undefined
   const selCity = sel && cityById(sel.city)
   if (sel && selCity) topics.add(selCity, feedOf(selCity).vehicle(selCity, sel))
@@ -336,7 +342,15 @@ map.on('dragstart', () => {
   userMoved = true
   followMe = false
   followVehicle = false
+  framing = false
   $('locate').classList.remove('on')
+})
+// Zooming by hand overrides the stop + vehicle framing; the map still follows the vehicle.
+map.on('zoomstart', () => {
+  if (!frameZooming) framing = false
+})
+map.on('zoomend', () => {
+  frameZooming = false
 })
 function closeAll(): void {
   setInfo(false)
@@ -381,8 +395,13 @@ function setCard(html: string): void {
  * Watches the card's `hidden` attribute rather than hooking every open/close path. Mutation
  * records arrive after the current task, so switching cards (stop → vehicle hides and shows the
  * card in one go) is no change at all.
+ *
+ * A vehicle opened from a stop's board gets a second entry on top ({card: true, sub: true}),
+ * so back returns to the stop first.
  */
-const isCardEntry = (): boolean => (history.state as { card?: boolean } | null)?.card === true
+const cardState = (): { card?: boolean; sub?: boolean } | null => history.state
+const isCardEntry = (): boolean => cardState()?.card === true
+const isSubEntry = (): boolean => isCardEntry() && cardState()?.sub === true
 let cardWasOpen = false
 let cardOpener: HTMLElement | null = null
 new MutationObserver(() => {
@@ -396,7 +415,7 @@ new MutationObserver(() => {
     // Only for keyboard users: after a tap on the map, focus is on the map, not a control.
     if (cardOpener && cardOpener !== mapEl) cardEl.querySelector<HTMLElement>('[data-act="close"]')?.focus({ preventScroll: true })
   } else {
-    if (isCardEntry()) history.back()
+    if (isCardEntry()) history.go(isSubEntry() ? -2 : -1)
     const f = document.activeElement
     if (cardOpener?.isConnected && (!f || f === document.body || cardEl.contains(f))) {
       cardOpener.focus({ preventScroll: true })
@@ -405,7 +424,11 @@ new MutationObserver(() => {
   }
 }).observe(cardEl, { attributes: true, attributeFilter: ['hidden'] })
 addEventListener('popstate', () => {
-  if (!isCardEntry() && !cardEl.hidden) closeAll()
+  if (!isCardEntry()) {
+    if (!cardEl.hidden) closeAll()
+  } else if (!isSubEntry() && fromStop) returnToStop()
+  // The entry we came back to has the URL from when it was left.
+  setParam('stop', stopSel ? stopKey(stopSel) : null)
 })
 
 /** Tell screen-reader users what just opened (once, not on every refresh). */
@@ -419,11 +442,102 @@ function announce(t: string): void {
 
 // ---------------------------------------------------------------- selection
 
+/** The stop whose board the selected vehicle was opened from, as it was left, to return to. */
+interface FromStop {
+  stop: StopRef
+  board: StopBoard | null
+  more: boolean
+  scroll: number
+  center: L.LatLng
+  zoom: number
+}
+let fromStop: FromStop | null = null
+/** Keeping both fromStop and the vehicle in view, instead of centring on the vehicle. */
+let framing = false
+let frameTrip = '' // tripKey of the trip that goes to the stop
+let frameZooming = false // the zoom in progress is frameBoth's, not the user's
+const FRAME_MAX_ZOOM = 16
+
+/** Open a vehicle from the stop board: show both on the map, with a way back to the stop. */
+function openFromBoard(id: string): void {
+  const m = vehicles.get(id)
+  const stop = board?.stop ?? stopSel
+  if (!m || !stop) return
+  const from: FromStop = {
+    stop,
+    board,
+    more: boardMore,
+    scroll: cardEl.querySelector('.board')?.scrollTop ?? 0,
+    center: map.getCenter(),
+    zoom: map.getZoom(),
+  }
+  if (!isSubEntry()) history.pushState({ card: true, sub: true }, '', location.href)
+  select(id, from)
+}
+
+/** Back from a vehicle to the board it was opened from, with the map as it was. */
+function returnToStop(): void {
+  const from = fromStop
+  if (!from) return
+  selectStop(from.stop, from)
+  map.setView(from.center, from.zoom)
+}
+
+/** Forget the stop to return to, along with its history entry if the card stays open. */
+function dropFromStop(): void {
+  if (!fromStop) return
+  fromStop = null
+  framing = false
+  stopsLayer.setSelected(null)
+  // Wait for the switch to finish; if the card closes instead, its observer goes back for both.
+  setTimeout(() => {
+    if (!fromStop && isSubEntry() && !cardEl.hidden) history.back()
+  })
+}
+
+/** Whether the selected vehicle has left the stop (or gone on to another trip). */
+function passedStop(m: Msg): boolean {
+  if (tripKey(m) !== frameTrip) return true
+  const at = trip && fromStop ? trip.stops.map((s) => s.id).lastIndexOf(fromStop.stop.id) : -1
+  if (!trip || at < 0) return false
+  return m.nextStop === 'EOL' || trip.stops.findIndex((s) => s.id === m.nextStop) > at
+}
+
+/**
+ * Keep the vehicle and its stop clear of the search bar and the card. The map only moves when
+ * one of them leaves that area, or when they fit a zoom level closer: no motion every second.
+ * False if there's nothing (left) to frame, so the map should follow the vehicle as usual.
+ */
+function frameBoth(m: Msg): boolean {
+  if (!framing || !fromStop) return false
+  const s = fromStop.stop
+  if (!Number.isFinite(s.lat) || passedStop(m)) {
+    framing = false
+    return false
+  }
+  const size = map.getSize()
+  const tl = L.point(40, $('top').getBoundingClientRect().bottom + 30)
+  const br = L.point(95, size.y - cardEl.getBoundingClientRect().top + 30) // right: zoom buttons
+  if (size.x - tl.x - br.x < 100 || size.y - tl.y - br.y < 100) return false // no room for two
+  const pts = L.latLngBounds([[s.lat, s.lng], [m.lat, m.lng]])
+  const zoom = map.getZoom()
+  const free = L.bounds(tl, size.subtract(br))
+  const inView = [pts.getSouthWest(), pts.getNorthEast()].every((p) => free.contains(map.latLngToContainerPoint(p)))
+  // Extra margin before zooming in, so it doesn't flip back and forth between two levels.
+  const closer = Math.min(FRAME_MAX_ZOOM, map.getBoundsZoom(pts, false, tl.add(br).add([40, 40])))
+  if (inView && closer <= zoom) return true
+  const target = inView ? closer : Math.min(FRAME_MAX_ZOOM, map.getBoundsZoom(pts, false, tl.add(br)))
+  frameZooming = target !== zoom
+  map.fitBounds(pts, { paddingTopLeft: tl, paddingBottomRight: br, maxZoom: target })
+  return true
+}
+
 /**
  * Select a vehicle (null = none). The map follows the selected vehicle until the user
  * drags it; selecting the same vehicle again re-centres on it and resumes following.
+ * `from`: the stop board it was opened from, kept on the map and one step back.
  */
-function select(id: string | null): void {
+function select(id: string | null, from: FromStop | null = null): void {
   if (selected === id) {
     const m = id && vehicles.get(id)
     if (m) {
@@ -436,8 +550,9 @@ function select(id: string | null): void {
   }
   selected = id
   if (id) setInfo(false)
+  vehicles.setSelected(id) // first: closing the stop drops its other far-away vehicles
   if (id && stopSel) selectStop(null)
-  vehicles.setSelected(id)
+  dropFromStop()
   tripLine.clear()
   trip = null
   tripK = ''
@@ -451,12 +566,18 @@ function select(id: string | null): void {
     followMe = false
     $('locate').classList.remove('on')
     const m = vehicles.get(id)
+    if (from && m) {
+      fromStop = from
+      framing = true
+      frameTrip = tripKey(m)
+      stopsLayer.setSelected(from.stop)
+    }
+    card.hidden = false // before moving the map: frameBoth measures it
     if (m) {
-      map.panTo([m.lat, m.lng])
+      if (!framing) map.panTo([m.lat, m.lng])
       onSelectedUpdate(m)
       announce(`Line ${m.desi || 'unknown'}${m.headsign ? ` to ${m.headsign}` : ''}${m.veh ? `, vehicle ${+m.veh}` : ''}`)
     }
-    card.hidden = false
   }
   updateTopics()
 }
@@ -473,7 +594,10 @@ function loadTrip(m: Msg): void {
       if (k !== tripK) return
       trip = t
       if (!t) tripNote = 'Route details not found'
-      else tripLine.show(t, COLORS[m.mode], m.mode)
+      else {
+        tripLine.show(t, COLORS[m.mode], m.mode)
+        if (fromStop) stopsLayer.setSelected(fromStop.stop) // redraw on top of the line
+      }
     })
     .catch((e) => {
       if (k !== tripK) return
@@ -491,8 +615,9 @@ function loadTrip(m: Msg): void {
 function onSelectedUpdate(m: Msg): void {
   if (tripKey(m) !== tripK) loadTrip(m)
   tripLine.update(m.lat, m.lng, m.nextStop)
-  if (followVehicle) map.panTo([m.lat, m.lng], { animate: true, duration: 1, easeLinearity: 1, noMoveStart: true })
   renderCard(m)
+  if (followVehicle && !frameBoth(m))
+    map.panTo([m.lat, m.lng], { animate: true, duration: 1, easeLinearity: 1, noMoveStart: true })
 }
 
 function renderCard(m: Msg): void {
@@ -531,7 +656,13 @@ function renderCard(m: Msg): void {
     }
   }
 
+  const back = fromStop
+    ? `<button type="button" class="back" data-act="back" aria-label="Back to ${escapeHtml(fromStop.stop.name || 'stop')}">
+      <svg viewBox="0 0 24 24" width="16" height="16"><path d="M15 5l-7 7 7 7"/></svg><span>${escapeHtml(fromStop.stop.name || 'Stop')}</span>
+    </button>`
+    : ''
   setCard(`
+    ${back}
     <div class="ch">
       <span class="badge ${modeClass(m.mode)}">${escapeHtml(m.desi || '?')}</span>
       <div class="dest"><b>${escapeHtml(dest ? `→ ${dest}` : (m.desi ?? ''))}</b><small>${meta}</small></div>
@@ -547,7 +678,12 @@ $('card').addEventListener('click', (e) => {
   const el = (e.target as HTMLElement).closest<HTMLElement>('[data-act]')
   const act = el?.dataset.act
   if (act === 'close') closeAll()
-  if (act === 'veh' && el?.dataset.id) select(el.dataset.id)
+  if (act === 'veh' && el?.dataset.id) openFromBoard(el.dataset.id)
+  if (act === 'back') {
+    // The same as the browser's back (popstate returns to the stop), so entries don't pile up.
+    if (isSubEntry()) history.back()
+    else returnToStop()
+  }
   if (act === 'more') loadMore()
   if (act === 'forget') forgetLocation()
 })
@@ -658,16 +794,17 @@ function parseStopParam(p: string): Pick<StopRef, 'city' | 'id'> | null {
   return { city: city.id, id }
 }
 
-function selectStop(s: StopRef | null): void {
+/** Open a stop's board (null = close). `from`: reopen it as it was left. */
+function selectStop(s: StopRef | null, from?: FromStop): void {
   if (s && stopSel && stopKey(stopSel) === stopKey(s)) return
   if (s) select(null)
   if (s) setInfo(false)
   stopSel = s
-  board = null
+  board = from?.board ?? null
   boardNote = ''
   boardSeq++
   stopGen++
-  boardMore = true
+  boardMore = from?.more ?? true
   loadingMore = false
   moreFailed = false
   clearInterval(boardTimer)
@@ -676,10 +813,17 @@ function selectStop(s: StopRef | null): void {
   const card = $('card')
   if (!s) {
     if (!selected) card.hidden = true
+    updateTopics() // stop tracking the vehicles on their way here
     return
   }
   card.hidden = false
   renderBoard()
+  if (from) {
+    const list = cardEl.querySelector('.board')
+    if (list) list.scrollTop = from.scroll
+    announce(`${s.name || 'Stop'} departures`)
+  }
+  updateTopics()
   loadBoard()
   // Count down every 10 s, refresh realtime estimates every 20 s.
   let n = 0
@@ -727,7 +871,11 @@ function loadBoard(): void {
             : 'Could not load departures.'
     })
     .finally(() => {
-      if (seq === boardSeq) renderBoard()
+      if (seq !== boardSeq) return
+      renderBoard()
+      updateTopics()
+      // Vehicles on their way start arriving about now: mark their rows without waiting for the timer.
+      for (const ms of [1500, 4000]) setTimeout(renderBoard, ms)
     })
 }
 
@@ -767,19 +915,28 @@ const dayFmt = new Intl.DateTimeFormat('en-GB', {
   month: 'numeric',
 })
 
+/** Vehicles may report from a little before their trip starts. */
+const TRIP_LEAD_S = 10 * 60
+
 /**
- * Matches live vehicles to departures: by trip id where the feed has one (GTFS-RT), else
- * (HFP) by route, direction, service day and start time.
+ * Subscribe to the vehicles on their way to the open stop, wherever they are. One filter per
+ * trip that's running by now, so only about as many vehicles as there are rows marked.
  */
-function tripMatchKey(
-  city: string,
-  tripId: string,
-  route: string,
-  dir: string,
-  date: string,
-  start: () => number,
-): string {
-  return tripId ? `${city}|${tripId}` : `${city}|${route}|${dir}|${date}|${start()}`
+function addBoardTopics(topics: Topics): void {
+  boardTrips = new Set()
+  boardRoutes = new Set()
+  const city = stopSel && cityById(stopSel.city)
+  if (!city || !board) return
+  const nowS = Date.now() / 1000
+  for (const d of board.departures) {
+    // at − clockSec = the service day's midnight
+    if (d.canceled || d.start < 0 || d.at - d.clockSec + d.start > nowS + TRIP_LEAD_S) continue
+    const topic = feedOf(city).trip(city, d)
+    if (!topic) continue
+    topics.add(city, topic)
+    boardTrips.add(departureTripKey(d, city.id))
+    boardRoutes.add(d.route)
+  }
 }
 
 /**
@@ -791,20 +948,20 @@ function liveByTrip(): Map<string, Msg> {
   const out = new Map<string, Msg>()
   for (const m of vehicles.visible()) {
     if (!m.tripId && (!m.start || !m.oday)) continue
-    out.set(tripMatchKey(m.city, m.tripId, m.route, m.dir, m.oday, () => tripStartSeconds(m.start, m.oday, m.tst)), m)
+    out.set(vehicleTripKey(m), m)
   }
   return out
 }
 
-/** The live vehicle running this departure, if it's on the map. */
+/** The live vehicle running this departure, if it's sending its position. */
 function vehicleFor(d: Departure, city: string, live: Map<string, Msg>): Msg | undefined {
   if (d.canceled) return undefined
   if (!d.tripId && d.start < 0) return undefined
-  return live.get(tripMatchKey(city, d.tripId, d.route, d.dir, d.date, () => d.start))
+  return live.get(departureTripKey(d, city))
 }
 
-const PIN =
-  '<svg class="pin" viewBox="0 0 24 24" width="14" height="14"><path d="M12 21s-6-5.5-6-11a6 6 0 0 1 12 0c0 5.5-6 11-6 11z"/><circle cx="12" cy="10" r="2"/></svg>'
+/** Marks the rows that open a vehicle. */
+const CHEVRON = '<svg viewBox="0 0 24 24" width="16" height="16"><path d="M9 5l7 7-7 7"/></svg>'
 
 function departureRow(d: Departure, city: string, nowS: number, live: Map<string, Msg>): string {
   const mins = Math.floor((d.at - nowS) / 60)
@@ -822,8 +979,9 @@ function departureRow(d: Departure, city: string, nowS: number, live: Map<string
     : ''
   return `<li class="${cls}"${attrs}>
       <span class="ln ${modeClass(d.mode)}">${escapeHtml(d.line || '?')}</span>
-      <span class="hs"><span>${escapeHtml(d.headsign)}</span>${veh ? PIN : ''}</span>
+      <span class="hs"><span>${escapeHtml(d.headsign)}</span></span>
       <time class="${d.realtime && !d.canceled ? 'rt' : ''}" title="${escapeHtml(title)}">${when}</time>
+      <span class="go">${veh ? CHEVRON : ''}</span>
     </li>`
 }
 

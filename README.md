@@ -10,7 +10,8 @@ moving in real time.
 - **Tap a stop** (stop dots appear when zoomed in, and on a selected vehicle's
   route): a live departures board like the screens at stops. It shows the next
   departures with realtime estimates (pulsing dot) and refreshes every 20 s. Tap
-  a departure marked with a pin to jump to that vehicle on the map. The stop is
+  a departure marked with `›` to open its vehicle: the map shows both the vehicle and the stop
+  until it gets there, and the link on top of the card (or back) returns to the stop. The stop is
   kept in the URL (`/?stop=hsl:1130446`), so you can bookmark "your" stop.
 - **Type a line** (`551`, `15 9`, `M1`) to see that line's vehicles anywhere in
   the region. The filter is kept in the URL (`/?line=551`), so you can bookmark it.

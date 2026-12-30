@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { areaFilters, parseMessage, routeFilter, topicModes, vehicleFilter } from './hfp'
+import { areaFilters, parseMessage, routeFilter, topicModes, tripFilter, vehicleFilter } from './hfp'
 import { clock, delayText, tripStartSeconds } from './time'
 import { decodePolyline } from './api'
 
@@ -51,6 +51,16 @@ describe('topic filters line up with real topics', () => {
     expect(match(routeFilter('2551'), topic)).toBe(true)
     expect(match(routeFilter('2550'), topic)).toBe(false)
     expect(match(vehicleFilter('0022', '01216'), topic)).toBe(true)
+  })
+  it('a trip filter matches only that departure', () => {
+    const t = { tripId: '', route: '2551', dir: '1', start: 16 * 3600 + 28 * 60 }
+    expect(match(tripFilter(t)!, topic)).toBe(true)
+    expect(match(tripFilter({ ...t, dir: '2' })!, topic)).toBe(false)
+    expect(match(tripFilter({ ...t, start: t.start + 600 })!, topic)).toBe(false)
+    // After midnight the service day runs past 24 h, but the topic has the clock time.
+    expect(tripFilter({ ...t, start: 24 * 3600 + 35 * 60 })).toContain('/00:35/#')
+    expect(tripFilter({ ...t, start: -1 })).toBeNull()
+    expect(tripFilter({ ...t, route: '#' })).toBeNull()
   })
   it('parses a message', () => {
     const payload = enc.encode(

@@ -306,6 +306,35 @@ svg {
   align-items: center;
   gap: 10px;
 }
+/* On a vehicle opened from a stop's board: back to that stop. */
+.back {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  max-width: 100%;
+  margin: -6px 0 4px -4px;
+  padding: 6px 8px 6px 0;
+  border: 0;
+  background: none;
+  color: var(--blue);
+  font: inherit;
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.back svg {
+  flex: none;
+}
+.back span {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.back:focus-visible {
+  outline: 3px solid var(--blue);
+  outline-offset: -1px;
+  border-radius: 8px;
+}
 .badge {
   flex: none;
   min-width: 34px;
@@ -450,9 +479,16 @@ svg {
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.board .pin {
+/* Always there, so the times line up whether or not the row opens a vehicle. */
+.board .go {
   flex: none;
+  width: 16px;
+  height: 16px;
+  margin: 0 -4px 0 -6px;
   color: #8fd3ff;
+}
+.board .go svg {
+  display: block;
 }
 .board time {
   flex: none;

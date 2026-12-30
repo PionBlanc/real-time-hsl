@@ -149,6 +149,14 @@ describe('topic filters', () => {
     expect(f).toEqual(['/gtfsrt/vp/tampere/+/+/TRAM/+/+/+/+/+/+/+/61;23/47/85/#'])
     expect(gtfsrt.area(tampere, { south: 61, north: 61, west: 23, east: 23 }, 100, false, new Set())).toEqual([])
   })
+  it('matches the trip-id level for a single trip', () => {
+    const m = parseMessage(TAMPERE.topic, TAMPERE.payload)!
+    const f = gtfsrt.trip(tampere, { tripId: m.tripId, route: m.route, dir: m.dir, start: -1 })!
+    const topic = TAMPERE.topic.split('/')
+    f.split('/').forEach((l, i) => l !== '+' && l !== '#' && expect(topic[i]).toBe(l))
+    expect(f.split('/')[10]).toBe(m.tripId)
+    expect(gtfsrt.trip(tampere, { tripId: '', route: '5', dir: '1', start: 0 })).toBeNull()
+  })
   it('matches a route', () => {
     expect(gtfsrt.route(tampere, '5')).toBe('/gtfsrt/vp/tampere/+/+/+/5/#')
   })

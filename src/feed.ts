@@ -53,6 +53,17 @@ export interface Msg {
   tst: string               // timestamp of this position, UTC ISO 8601
 }
 
+/** One scheduled trip, identified like the live feeds do (same meaning as in Msg). */
+export interface TripRef {
+  tripId: string // "" if the feed has none (HSL)
+  route: string
+  dir: string    // "1" or "2"
+  start: number  // s since service-day midnight, may exceed 86400 (-1 = unknown)
+}
+
+/** Whether s can be used as one topic level (no separators or wildcards). */
+export const isTopicLevel = (s: string): boolean => /^[^/+#]+$/.test(s)
+
 /**
  * A live position feed on one MQTT broker. All topic filters are for one city; a feed may
  * serve several cities (Digitransit's broker carries every GTFS-RT city).
@@ -68,6 +79,8 @@ export interface Feed {
   area(city: City, box: Box, maxFilters: number, onlyMoved: boolean, modes: ReadonlySet<Mode>): Array<string>
   /** All vehicles on a route (route id without the feed prefix). */
   route(city: City, routeId: string): string
+  /** The vehicle running one trip, wherever it is; null if the trip can't be told apart. */
+  trip(city: City, t: TripRef): string | null
   /** This one vehicle, wherever it goes. */
   vehicle(city: City, m: Msg): string
   /** Vehicles that may have this side number (the app still checks Msg.veh). */
